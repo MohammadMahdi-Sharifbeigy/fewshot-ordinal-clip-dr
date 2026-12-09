@@ -5,7 +5,7 @@ Runs are stored under one folder (by default `<project>/results_shared/`, next t
 
     results_shared/<key>/config.yaml               resolved config (once per key)
     results_shared/<key>/names.txt                 every name this config was run under
-    results_shared/<key>/CFP_<k>shot_s<seed>/      best.ckpt, last.ckpt, test_stats.json, geometry.json
+    results_shared/<key>/CFP_<k>shot_s<seed>/      best.ckpt, test_stats.json, run_info.json, geometry.json
 
 Two notebooks that train the same configuration (e.g. "Ours (Full)" in the main
 notebook and "Ours (master)" in a direction notebook) therefore share one run.
@@ -18,11 +18,20 @@ that changes results, raise CACHE_VERSION so old runs are not reused.
 Training follows the main notebook: validation every epoch, `best.ckpt` (best
 val_qwk) and `last.ckpt` after every epoch, resume from `last.ckpt`, test with
 the best checkpoint, k = 0 tests the untrained model.
+
+`last.ckpt` is only needed to resume an interrupted run, so it is deleted once a
+run has finished (pass keep_last_ckpt=True to keep it). Before that, run_info.json
+records what best.ckpt does not hold: wall-clock times, the per-epoch history
+(losses, validation metrics, learning rate, seconds), the final epoch and step,
+the early-stopping state and the final learning rate.
 """
 import contextlib
 import hashlib
 import io
 import json
+import platform
+import time
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
@@ -145,6 +154,85 @@ class EpochBar(pl.Callback):
                 bar.close()
 
 
+def _plain(value):
+    """Tensors, numpy numbers and containers as plain JSON values."""
+    if isinstance(value, dict):
+        return {str(k): _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    if isinstance(value, (bool, int, float, str)) or value is None:
+        return value
+    if hasattr(value, "item"):
+        try:
+            return value.item()
+        except (ValueError, RuntimeError):
+            return value.tolist()
+    return str(value)
+
+
+class RunRecorder(pl.Callback):
+    """Wall-clock times and per-epoch history of one run (written to run_info.json).
+
+    `seconds` of an epoch covers its training and its validation.
+    """
+
+    def __init__(self):
+        self.history, self.fit_seconds, self._fit_start, self._epoch_start = [], 0.0, None, None
+
+    def on_fit_start(self, trainer, pl_module):
+        self._fit_start = time.time()
+
+    def on_fit_end(self, trainer, pl_module):
+        if self._fit_start is not None:
+            self.fit_seconds = time.time() - self._fit_start
+
+    def on_train_epoch_start(self, trainer, pl_module):
+        self._epoch_start = time.time()
+
+    def on_train_epoch_end(self, trainer, pl_module):
+        row = {"epoch": trainer.current_epoch, "seconds": round(time.time() - self._epoch_start, 3)}
+        for key, value in trainer.callback_metrics.items():
+            try:
+                row[key] = float(value)
+            except (TypeError, ValueError):
+                pass
+        if trainer.optimizers:
+            row["lr"] = float(trainer.optimizers[0].param_groups[0]["lr"])
+        self.history.append(row)
+
+
+def _run_info(trainer, model, recorder, early_stop, checkpoint, best_state, resumed_from, started,
+              test_seconds) -> dict:
+    """What a finished run knows beyond best.ckpt: times, history and the state at its last epoch."""
+    fitted = trainer.max_epochs > 0
+    return _plain({
+        "started_at": started.isoformat(timespec="seconds"),
+        "finished_at": datetime.now().isoformat(timespec="seconds"),
+        "fit_seconds": round(recorder.fit_seconds, 1),
+        "test_seconds": round(test_seconds, 1),
+        "mean_epoch_seconds": (round(sum(r["seconds"] for r in recorder.history) / len(recorder.history), 2)
+                               if recorder.history else None),
+        "resumed_from_epoch": resumed_from,
+        "max_epochs": trainer.max_epochs,
+        "last_epoch": trainer.current_epoch - 1 if fitted else None,
+        "last_global_step": trainer.global_step,
+        "stopped_early": bool(fitted and early_stop.stopped_epoch > 0),
+        "early_stopping": {"monitor": early_stop.monitor, "patience": early_stop.patience,
+                           "wait_count": early_stop.wait_count, "stopped_epoch": early_stop.stopped_epoch,
+                           "best_score": early_stop.best_score} if fitted else None,
+        "best_epoch": best_state.get("epoch") if best_state else None,
+        "best_global_step": best_state.get("global_step") if best_state else None,
+        "best_score": checkpoint.best_model_score if fitted else None,
+        "last_lr": [g["lr"] for g in trainer.optimizers[0].param_groups] if fitted and trainer.optimizers else None,
+        "trainable_parameters": sum(p.numel() for p in model.parameters() if p.requires_grad),
+        "precision": str(trainer.precision),
+        "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
+        "versions": {"python": platform.python_version(), "torch": torch.__version__,
+                     "pytorch_lightning": pl.__version__},
+        "history": recorder.history,
+    })
+
+
 def cached_metrics(config_path, k_shot, seed, results_root, overrides=(), data_dir=None):
     """Metrics of a finished run, or None (never trains)."""
     cfg = load_run_config(config_path, k_shot, seed, overrides, data_dir)
@@ -153,8 +241,11 @@ def cached_metrics(config_path, k_shot, seed, results_root, overrides=(), data_d
 
 
 def run_experiment(name: str, config_path: str, k_shot: int, seed: int, results_root,
-                   overrides=(), data_dir=None, force_retrain: bool = False) -> dict:
-    """Train (or load from the shared cache) one run and return its test metrics."""
+                   overrides=(), data_dir=None, force_retrain: bool = False, keep_last_ckpt: bool = False) -> dict:
+    """Train (or load from the shared cache) one run and return its test metrics.
+
+    After a finished run, run_info.json is written and last.ckpt deleted (unless keep_last_ckpt).
+    """
     from src.data.datamodule import FewShotDataModule
     from src.models.runner import FewShotOrdinalRunner
 
@@ -175,9 +266,15 @@ def run_experiment(name: str, config_path: str, k_shot: int, seed: int, results_
     monitor = cfg.train.get("early_stopping_monitor", "val_qwk")
     mode = cfg.train.get("early_stopping_mode", "max")
     checkpoint = ModelCheckpoint(dirpath=str(out_dir), filename="best", monitor=monitor, mode=mode,
-                                 save_top_k=1, save_last=True)
-    callbacks = [EarlyStopping(monitor=monitor, patience=cfg.train.get("early_stopping_patience", 20), mode=mode),
-                 checkpoint, EpochBar(f"{name} | k={k_shot} seed={seed}", cfg.train.epochs)]
+                                 save_top_k=1, enable_version_counter=False)
+    # save_last=True only refreshes last.ckpt when the best improves, so a resumed run restarted
+    # from its best epoch. This callback writes the true last epoch after every epoch.
+    last_checkpoint = ModelCheckpoint(dirpath=str(out_dir), filename="last", monitor=None, save_top_k=1,
+                                      every_n_epochs=1, enable_version_counter=False)
+    early_stop = EarlyStopping(monitor=monitor, patience=cfg.train.get("early_stopping_patience", 20), mode=mode)
+    recorder = RunRecorder()
+    callbacks = [early_stop, checkpoint, last_checkpoint, EpochBar(f"{name} | k={k_shot} seed={seed}", cfg.train.epochs),
+                 recorder]
     precision = "bf16-mixed" if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else "32-true"
     trainer = pl.Trainer(
         max_epochs=cfg.train.epochs if k_shot != 0 else 0,
@@ -187,17 +284,23 @@ def run_experiment(name: str, config_path: str, k_shot: int, seed: int, results_
     )
 
     geometry = []
+    started = datetime.now()
+    last_ckpt = out_dir / "last.ckpt"
+    resumed_from, best_state = None, None
     with contextlib.redirect_stdout(io.StringIO()):
         if k_shot != 0:
-            last_ckpt = out_dir / "last.ckpt"
+            if last_ckpt.exists():
+                resumed_from = torch.load(last_ckpt, map_location="cpu", weights_only=False).get("epoch")
             trainer.fit(model, datamodule=datamodule,
                         ckpt_path=str(last_ckpt) if last_ckpt.exists() else None, weights_only=False)
             geometry = list(getattr(model, "geometry_history", []))
             # Test with the best checkpoint
             if checkpoint.best_model_path:
-                state = torch.load(checkpoint.best_model_path, map_location="cpu", weights_only=False)
-                model.load_state_dict(state["state_dict"])
+                best_state = torch.load(checkpoint.best_model_path, map_location="cpu", weights_only=False)
+                model.load_state_dict(best_state["state_dict"])
+        t_test = time.time()
         trainer.test(model, datamodule=datamodule, verbose=False)
+        test_seconds = time.time() - t_test
 
     metrics = json_safe(model.latest_metrics)
     with open(stats_file, "w") as f:
@@ -205,6 +308,14 @@ def run_experiment(name: str, config_path: str, k_shot: int, seed: int, results_
     if geometry:
         with open(out_dir / "geometry.json", "w") as f:
             json.dump(json_safe(geometry), f, indent=2)
+    # Everything last.ckpt holds beyond best.ckpt (except its weights and optimizer state, which
+    # only serve to resume) goes into run_info.json; then last.ckpt is no longer needed.
+    info = _run_info(trainer, model, recorder, early_stop, checkpoint, best_state, resumed_from, started,
+                     test_seconds)
+    with open(out_dir / "run_info.json", "w") as f:
+        json.dump(info, f, indent=2)
+    if not keep_last_ckpt and last_ckpt.exists():
+        last_ckpt.unlink()
     return metrics
 
 
