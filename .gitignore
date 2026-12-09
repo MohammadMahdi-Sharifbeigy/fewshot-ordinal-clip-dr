@@ -19,6 +19,7 @@ wandb/
 # Data and Results
 /data/
 results/
+results-curropted/
 results_v2/
 results_v3/
 results_shared/
@@ -50,6 +51,9 @@ notebooks/*copy*.ipynb
 
 # Local tool state (Claude Code worktrees and preview config)
 .claude/
+
+# Documents (proposals, presentation, study guides) are kept out of git
+docs/
 
 # LaTeX build files (the PDF is kept)
 docs/**/*.aux
