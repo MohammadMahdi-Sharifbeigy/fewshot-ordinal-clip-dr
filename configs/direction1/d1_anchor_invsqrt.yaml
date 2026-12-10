@@ -1,4 +1,6 @@
-# lambda_k from DeepDRiD training-split prevalence (population prior)
+# lambda_k from the grade prevalence of the images the run trains on (support set or,
+# with full data, the training part). With k shots per grade all counts are equal, so
+# this equals uniform weighting at every k > 0; it differs only with full data.
 defaults:
   - d1_full
 model:

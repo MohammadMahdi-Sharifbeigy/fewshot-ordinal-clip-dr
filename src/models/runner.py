@@ -47,12 +47,11 @@ def resolve_loss_weights(loss_cfg) -> dict[str, float]:
     }
 
 
-def population_grade_counts(manifest_path: str, num_ranks: int) -> list[int]:
-    """Grade counts of the full training split (manifest rows with split == "train")."""
-    import pandas as pd
-
-    df = pd.read_csv(manifest_path)
-    grades = df.loc[df["split"] == "train", "grade"].astype(int)
+def support_grade_counts(support_dataset, num_ranks: int) -> list[int]:
+    """Grade counts of the images this run trains on: the k-shot support set, or the
+    training part of full data. No labels beyond those (Protocol A); with k shots per
+    grade the counts are equal, so inverse-sqrt weights equal the uniform ones."""
+    grades = support_dataset.df["grade"].astype(int)
     return [int((grades == k).sum()) for k in range(num_ranks)]
 
 
@@ -258,7 +257,7 @@ class FewShotOrdinalRunner(pl.LightningModule):
         if not self.direct:
             return
         if self.anchor_weighting == "inverse_sqrt_freq":
-            counts = population_grade_counts(self.cfg.data.manifest, self.num_ranks)
+            counts = support_grade_counts(self.trainer.datamodule.support_dataset, self.num_ranks)
             self.prompt_learner.set_anchor_lambdas(inverse_sqrt_freq_lambdas(counts))
         elif self.anchor_weighting == "clap":
             self.prompt_learner.set_anchor_lambdas(self._clap_zero_shot_lambdas())
