@@ -7,3 +7,10 @@ data:
   modality: "CFP"
   manifest: "data/DeepDRiD/CFP_manifest.csv"
   splits_dir: "data/DeepDRiD/splits"
+train:
+  # RAdam (weight decay 5e-4) is the default of our model and of the directions, which
+  # inherit this file: with AdamW, full fine-tuning collapsed at few shots, with RAdam it
+  # trained (recipe notebook, sections 8 and 8b). The baselines inherit default.yaml and
+  # set their own optimizer (configs/baselines/).
+  optimizer: "radam"
+  weight_decay: 5e-4
