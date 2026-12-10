@@ -58,6 +58,8 @@ def main():
 
     # Supports are nested across k and independent of which k values are
     # requested; the query (validation) set excludes every support patient.
+    # `*_query.txt` is a validation set despite its name: only Protocol C (oracle
+    # checkpoint selection) reads it. The test set is the manifest's 'test' split.
     for seed in seeds:
         for k in k_shots:
             support, query = few_shot_split(df_train, k, seed)
