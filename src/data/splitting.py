@@ -54,7 +54,12 @@ def support_order(df_train: pd.DataFrame, grade: int, seed: int) -> list[str]:
 
 
 def few_shot_split(df_train: pd.DataFrame, k: int, seed: int) -> tuple[list[str], list[str]]:
-    """k images per grade as support; the query holds every image of the other patients."""
+    """k images per grade as support; the query holds every image of the other patients.
+
+    "Query" is the historical name of the second list (files `*_query.txt`). It is a
+    validation set, used only for Protocol C's oracle checkpoint selection; the test
+    images (the query, in CLIP few-shot terms) are the official test split.
+    """
     support = []
     for grade in sorted(df_train["grade"].unique()):
         order = support_order(df_train, grade, seed)

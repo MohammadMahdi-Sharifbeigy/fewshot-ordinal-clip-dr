@@ -63,11 +63,18 @@ def get_transform(image_size: int = 224, is_train: bool = True, style: str = "cl
 class FewShotDataModule(pl.LightningDataModule):
     """Lightning DataModule for few-shot MMRDR evaluation.
 
-    Support set  = k_shot images per grade (train DataLoader).
-    Query set    = remaining training images (val DataLoader).
-    Test set     = official held-out test split (test DataLoader).
+    Support set     = k_shot images per grade (train DataLoader): the only images
+                      training sees.
+    Validation set  = every training image of the patients with no support image
+                      (val DataLoader). It is read from `*_query.txt` and kept in
+                      `self.query_dataset`; both names are historical. In CLIP few-shot
+                      terms the query is the test set; this set is a validation set and
+                      is used only to pick Protocol C's oracle checkpoint (best val_qwk).
+                      Protocol A (main) never uses it (src/utils/experiment.py).
+    Test set        = official held-out test split, 400 images (test DataLoader); both
+                      protocols report on it, and it is never used for selection.
 
-    Full data (k_shot = -1): trains on the train split minus a stratified
+    Full data (k_shot = -1): trains on the train split minus a patient-grouped
     `data.full_val_fraction` holdout, which serves as the validation set.
 
     Batch size for the support DataLoader is automatically clamped to
@@ -118,8 +125,8 @@ class FewShotDataModule(pl.LightningDataModule):
                 image_root=self.image_root,
             )
         elif self.k_shot == -1:
-            # Full data: hold out a stratified part of the TRAIN split for
-            # validation (early stopping / checkpoint selection). The test
+            # Full data: hold out a patient-grouped part of the TRAIN split for
+            # validation (Protocol C's checkpoint selection only). The test
             # split must never be used for model selection.
             train_paths, val_paths = self._full_data_holdout()
             self.support_dataset = MMRDRDataset(
