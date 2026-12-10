@@ -26,3 +26,8 @@ loss:
   w_desc: 0.0
   w_anchor: 0.0
   w_path: 0.0
+train:
+  # Kept at the earlier shared recipe (AdamW, weight decay 1e-4): deepdrid_cfp.yaml now
+  # sets RAdam for our model and the directions only, not for the baselines.
+  optimizer: "adamw"
+  weight_decay: 1e-4
