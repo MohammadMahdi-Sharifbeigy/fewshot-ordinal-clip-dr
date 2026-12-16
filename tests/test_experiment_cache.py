@@ -29,6 +29,16 @@ def test_same_config_through_overrides_or_file_shares_a_key():
     assert config_key(via_file) == config_key(via_overrides)
 
 
+def test_ours_full_file_equals_full_finetune_override():
+    # ours_full.yaml inherits deepdrid_cfp.yaml, which inherits default.yaml: the default model
+    # (F + RAdam) must reuse the runs made as the "+F" override of deepdrid_cfp.yaml
+    for k in (-1, 1):
+        via_file = load_run_config("configs/ours_full.yaml", k, 1)
+        via_override = load_run_config("configs/deepdrid_cfp.yaml", k, 1,
+                                       overrides=["model.image_encoder.full_finetune=true"])
+        assert config_key(via_file) == config_key(via_override)
+
+
 def test_find_runs_by_name(tmp_path):
     cfg = load_run_config("configs/deepdrid_cfp.yaml", 8, 2)
     _register(tmp_path, cfg, "Ours (Full)")
