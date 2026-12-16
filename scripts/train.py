@@ -42,11 +42,12 @@ def load_config(config_path: str, overrides: list[str] | None = None) -> DictCon
     cfg = OmegaConf.load(path)
 
     if "defaults" in cfg:
-        # Merge all defaults in order, then overlay the specific config on top
+        # Merge all defaults in order (each resolved recursively, so a default
+        # may itself have defaults), then overlay the specific config on top
         merged = OmegaConf.create({})
         for default_ref in cfg.defaults:
             default_path = _resolve_default(path, default_ref)
-            default_cfg = OmegaConf.load(default_path)
+            default_cfg = load_config(str(default_path))
             merged = OmegaConf.merge(merged, default_cfg)
         # Remove 'defaults' key before merging (it's metadata, not a model field)
         cfg_without_defaults = OmegaConf.masked_copy(
