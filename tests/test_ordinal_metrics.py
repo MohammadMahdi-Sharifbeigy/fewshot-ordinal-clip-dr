@@ -60,3 +60,31 @@ def test_confusion_and_bundle():
     assert set(out) == {"confusion_matrix", "odc_full", "odc_offdiag", "monotone_row_frac_full",
                         "monotone_row_frac_offdiag", "mean_mass_by_dist", "ece"}
     assert math.isclose(expected_calibration_error(probs, t), 1 / 6, rel_tol=1e-6)
+
+
+def test_compute_metrics_matches_runner():
+    """compute_metrics returns exactly what the runner's evaluation computes."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from src.models.runner import FewShotOrdinalRunner
+    from src.utils.ordinal_metrics import compute_metrics
+
+    rng = np.random.default_rng(0)
+    logits = rng.normal(size=(200, 5))
+    probs = np.exp(logits) / np.exp(logits).sum(1, keepdims=True)
+    preds = probs.argmax(1)
+    targets = rng.integers(0, 5, size=200)
+    fake = SimpleNamespace(val_preds=[torch.tensor(preds)], val_targets=[torch.tensor(targets)],
+                           val_probs=[torch.tensor(probs)], num_ranks=5, log=lambda *a, **k: None)
+    FewShotOrdinalRunner._shared_eval_epoch_end(fake, "test")
+    ref = fake.latest_metrics
+
+    got = compute_metrics(targets, preds, probs, 5)
+    assert set(got) == set(ref)
+    for key, value in ref.items():
+        if key == "confusion_matrix":
+            assert np.array_equal(np.asarray(got[key]), np.asarray(value))
+        else:
+            assert np.allclose(got[key], value), key
