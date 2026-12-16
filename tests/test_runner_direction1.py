@@ -1,8 +1,11 @@
+from types import SimpleNamespace
+
+import pandas as pd
 import torch
 from omegaconf import OmegaConf
 
 from src.models.prompt_learner.ordinal_geometry import OrdinalGeometryEmbeddings
-from src.models.runner import clap_lambdas, population_grade_counts, resolve_loss_weights, unpack_batch
+from src.models.runner import clap_lambdas, resolve_loss_weights, support_grade_counts, unpack_batch
 
 
 def test_resolve_loss_weights_backcompat():
@@ -16,11 +19,9 @@ def test_resolve_loss_weights_new_keys_win():
     assert w["w_clipdr"] == 0.0 and w["w_ladder"] == 2.0 and w["w_sms"] == 0.0
 
 
-def test_population_grade_counts(tmp_path):
-    p = tmp_path / "m.csv"
-    p.write_text("path,modality,grade,lesion,lr,split\na,CFP,0,,0,train\nb,CFP,0,,0,train\n"
-                 "c,CFP,4,,0,train\nd,CFP,1,,0,test\n")
-    assert population_grade_counts(str(p), 5) == [2, 0, 0, 0, 1]
+def test_support_grade_counts():
+    support = SimpleNamespace(df=pd.DataFrame({"grade": [0, 0, 4]}))
+    assert support_grade_counts(support, 5) == [2, 0, 0, 0, 1]
 
 
 def test_renorm_after_optimizer_step():

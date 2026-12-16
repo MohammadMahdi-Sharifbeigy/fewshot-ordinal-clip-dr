@@ -70,6 +70,10 @@ train:
   scheduler: "cosine"
   warmup_epochs: 5
   early_stopping_patience: 20
+  # auto: validate only at full data (k = -1): there the best val_qwk checkpoint on the
+  # 20% holdout is reported (Protocol C); k >= 0 never validates (Protocol A, last
+  # epoch). true / false force it at every k.
+  validate: auto
   early_stopping_monitor: "val_qwk"
   early_stopping_mode: "max"
 metrics: ["qwk", "mae", "macro_f1", "auc", "acc", "los"]
