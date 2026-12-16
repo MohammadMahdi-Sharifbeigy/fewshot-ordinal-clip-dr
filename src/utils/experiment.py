@@ -5,8 +5,9 @@ keyed by a hash of the run's fully resolved config, not by its name:
 
     results_shared_v2/<key>/config.yaml            resolved config (once per key)
     results_shared_v2/<key>/names.txt              every name this config was run under
-    results_shared_v2/<key>/CFP_<k>shot_s<seed>/   best.ckpt, last_weights.ckpt, test_stats.json, test_stats_oracle.json,
-                                                   run_info.json, geometry.json
+    results_shared_v2/<key>/CFP_<k>shot_s<seed>/   last_weights.ckpt, test_stats.json, run_info.json,
+                                                   geometry.json; with validation also best.ckpt
+                                                   and test_stats_oracle.json
 
 Two notebooks that train the same configuration (e.g. "Ours (Full)" in the main
 notebook and "Ours (master)" in a direction notebook) therefore share one run.
@@ -17,13 +18,20 @@ The key does not see the code. After changing model or training code in a way
 that changes results, raise CACHE_VERSION so old runs are not reused.
 
 Evaluation protocols. Every run trains for the full `train.epochs` budget with no
-early stopping, then tests two checkpoints on the official held-out test split:
+early stopping, then tests on the official held-out test split:
 
     Protocol A (main)    the last epoch -> test_stats.json. Training sees only the
-                         k-shot support set; the validation set is never used.
-    Protocol C (oracle)  the epoch with the best val_qwk on the large validation set
-                         -> test_stats_oracle.json. A reference only: it selects with
-                         far more labels than k ("oracle selection").
+                         k-shot support set.
+    Protocol C (oracle)  only with `train.validate: true`: the epoch with the best
+                         val_qwk on the large validation set -> test_stats_oracle.json.
+                         A reference only: it selects with far more labels than k
+                         ("oracle selection").
+
+`train.validate` is false by default (configs/default.yaml): then no validation
+runs at all (no validation loop, no sanity check, no best.ckpt), so the run does
+not even read the validation set. With it true, validation runs every epoch only to
+pick Protocol C's checkpoint; training and Protocol A are the same apart from the
+random-number stream the validation loader draws from.
 
 The validation set is the `*_query.txt` split file (every training image of the
 patients that have no support image) or, with full data, the 20% patient holdout.
@@ -34,9 +42,9 @@ Runs of the earlier protocol (best checkpoint with early stopping on that
 validation set, CACHE_VERSION 1) stay in `results_shared/` and are not mixed in.
 
 `last.ckpt` is only needed to resume an interrupted run, so it is deleted once a
-run has finished and both protocols are tested (pass keep_last_ckpt=True to keep
-it). Its weights stay as `last_weights.ckpt` (Protocol A's model, no optimizer
-state). Before that, run_info.json records what best.ckpt does not hold: wall-clock
+run has finished and been tested (pass keep_last_ckpt=True to keep it). Its weights
+stay as `last_weights.ckpt` (Protocol A's model, no optimizer state). Before that,
+run_info.json records what the checkpoints do not hold: wall-clock
 times, the per-epoch history (losses, validation metrics, learning rate,
 seconds), the final epoch and step and the final learning rate.
 """
@@ -52,7 +60,7 @@ from pathlib import Path
 import pandas as pd
 import pytorch_lightning as pl
 import torch
-from omegaconf import OmegaConf
+from omegaconf import OmegaConf, open_dict
 from pytorch_lightning.callbacks import ModelCheckpoint
 from tqdm.auto import tqdm
 
@@ -75,7 +83,10 @@ _IGNORED_KEYS = {"manifest", "splits_dir", "num_workers", "k_shot", "seed"}
 
 
 def seeds_for(k_shot: int, seeds=(1, 2, 3)) -> list[int]:
-    """Seeds of one k: LOW_K_SEEDS for 1 <= k <= 4, otherwise `seeds`."""
+    """Seeds of one k: [1] for k = 0 (no training, nothing random), LOW_K_SEEDS for
+    1 <= k <= 4, otherwise `seeds`."""
+    if k_shot == 0:
+        return [1]
     return list(LOW_K_SEEDS) if 1 <= k_shot <= 4 else list(seeds)
 
 
@@ -100,7 +111,13 @@ def load_run_config(config_path: str, k_shot: int, seed: int, overrides=(), data
         data_dir = Path(data_dir)
         base += [f"data.manifest={(data_dir / 'CFP_manifest.csv').as_posix()}",
                  f"data.splits_dir={(data_dir / 'splits').as_posix()}"]
-    return load_config(config_path, base + list(overrides))
+    cfg = load_config(config_path, base + list(overrides))
+    # train.validate "auto" (default): validate only at full data. Resolved here, before
+    # anything reads or hashes the config, so the cache key sees the actual bool.
+    if str(cfg.train.get("validate", "auto")).lower() == "auto":
+        with open_dict(cfg):
+            cfg.train.validate = k_shot == -1
+    return cfg
 
 
 def config_key(cfg) -> str:
@@ -237,23 +254,24 @@ class RunRecorder(pl.Callback):
 
 
 def _run_info(trainer, model, datamodule, recorder, checkpoint, best_state, resumed_from, started,
-              test_seconds) -> dict:
-    """What a finished run knows beyond best.ckpt: times, history and the state at its last epoch."""
+              test_seconds, validate) -> dict:
+    """What a finished run knows beyond its checkpoints: times, history and the state at its last epoch."""
     fitted = trainer.max_epochs > 0
     last_epoch = trainer.current_epoch - 1 if fitted else None
     best_epoch = best_state.get("epoch") if best_state else None
     size = lambda name: len(getattr(datamodule, name)) if getattr(datamodule, name, None) is not None else 0
+    protocols = {"A": {"file": STATS_FILES["A"], "checkpoint": "last epoch", "epoch": last_epoch,
+                       "uses_validation": False}}
+    if validate:
+        protocols["C"] = {"file": STATS_FILES["C"], "checkpoint": f"best {checkpoint.monitor} on the validation set",
+                          "epoch": best_epoch if fitted else None, "uses_validation": True}
     return _plain({
         "cache_version": CACHE_VERSION,
-        "protocols": {
-            "A": {"file": STATS_FILES["A"], "checkpoint": "last epoch", "epoch": last_epoch,
-                  "uses_validation": False},
-            "C": {"file": STATS_FILES["C"], "checkpoint": f"best {checkpoint.monitor} on the validation set",
-                  "epoch": best_epoch if fitted else None, "uses_validation": True},
-        },
+        "validation_run": validate,
+        "protocols": protocols,
         # support = training images; validation = the *_query.txt file (or the full-data
-        # holdout), used only by Protocol C; test = the official held-out test split
-        "images": {"support": size("support_dataset"), "validation": size("query_dataset"),
+        # holdout), read only when validation runs (Protocol C); test = the official test split
+        "images": {"support": size("support_dataset"), "validation": size("query_dataset") if validate else 0,
                    "test": size("test_dataset")},
         "started_at": started.isoformat(timespec="seconds"),
         "finished_at": datetime.now().isoformat(timespec="seconds"),
@@ -267,7 +285,7 @@ def _run_info(trainer, model, datamodule, recorder, checkpoint, best_state, resu
         "last_global_step": trainer.global_step,
         "best_epoch": best_epoch,
         "best_global_step": best_state.get("global_step") if best_state else None,
-        "best_score": checkpoint.best_model_score if fitted else None,
+        "best_score": checkpoint.best_model_score if fitted and checkpoint is not None else None,
         "last_lr": [g["lr"] for g in trainer.optimizers[0].param_groups] if fitted and trainer.optimizers else None,
         "trainable_parameters": sum(p.numel() for p in model.parameters() if p.requires_grad),
         "precision": str(trainer.precision),
@@ -278,32 +296,63 @@ def _run_info(trainer, model, datamodule, recorder, checkpoint, best_state, resu
     })
 
 
-def cached_metrics(config_path, k_shot, seed, results_root, overrides=(), data_dir=None, protocol: str = "A"):
-    """Metrics of a finished run under `protocol` ("A" last epoch, "C" oracle), or None (never trains)."""
+def _main_protocol(saved_cfg, k_shot: int):
+    """Which protocol a cached run reports under "main", or None if it does not count.
+
+    Configs without train.validate (made before 2026-12-11, validation every epoch) never
+    count. Full data counts only if it validated (Protocol C). Other k: Protocol A if the
+    run did not validate; a config that validates at every k (a recipe variant or baseline
+    retrained that way) reports C; k = 0 never validates, so it is A.
+    """
+    train = saved_cfg.get("train") or {}
+    if "validate" not in train:
+        return None
+    validate = str(train.get("validate")).lower() == "true"
+    if k_shot == -1:
+        return "C" if validate else None
+    return "C" if validate and k_shot != 0 else "A"
+
+
+def cached_metrics(config_path, k_shot, seed, results_root, overrides=(), data_dir=None, protocol: str = "main"):
+    """Metrics of a finished run, or None (never trains).
+
+    protocol "main" (default): Protocol C at k = -1, A otherwise (see _main_protocol);
+    "A": last epoch (test_stats.json); "C": best val_qwk checkpoint (test_stats_oracle.json).
+    """
     cfg = load_run_config(config_path, k_shot, seed, overrides, data_dir)
+    if protocol == "main":
+        protocol = _main_protocol(cfg, k_shot)
+        if protocol is None:
+            return None
     stats = run_dir(results_root, cfg) / STATS_FILES[protocol]
     return json.load(open(stats)) if stats.exists() else None
 
 
 def run_experiment(name: str, config_path: str, k_shot: int, seed: int, results_root,
                    overrides=(), data_dir=None, force_retrain: bool = False, keep_last_ckpt: bool = False,
-                   protocol: str = "A") -> dict:
+                   protocol: str = "main") -> dict:
     """Train (or load from the shared cache) one run and return its test metrics under `protocol`.
 
-    Trains the full `train.epochs` budget (no early stopping) and tests both the last epoch
-    (Protocol A, test_stats.json) and the best val_qwk checkpoint (Protocol C, oracle,
-    test_stats_oracle.json). After that, run_info.json is written and last.ckpt deleted
-    (unless keep_last_ckpt).
+    Trains the full `train.epochs` budget (no early stopping) and tests the last epoch
+    (Protocol A, test_stats.json). With `train.validate: true` it also validates every
+    epoch and tests the best val_qwk checkpoint (Protocol C, oracle, test_stats_oracle.json).
+    After that, run_info.json is written and last.ckpt deleted (unless keep_last_ckpt).
     """
     from src.data.datamodule import FewShotDataModule
     from src.models.runner import FewShotOrdinalRunner
 
     cfg = load_run_config(config_path, k_shot, seed, overrides, data_dir)
+    validate = bool(cfg.train.get("validate", False)) and k_shot != 0
+    protocols = ["A", "C"] if validate else ["A"]
+    if protocol == "main":
+        protocol = "C" if validate else "A"
+    if protocol not in protocols and k_shot != 0:
+        raise ValueError(f"Protocol {protocol} needs train.validate=true; this run has no validation")
     out_dir = run_dir(results_root, cfg)
     _register(results_root, cfg, name)
-    stats_paths = {p: out_dir / f for p, f in STATS_FILES.items()}
+    stats_paths = {p: out_dir / STATS_FILES[p] for p in protocols}
     if all(p.exists() for p in stats_paths.values()) and not force_retrain:
-        return json.load(open(stats_paths[protocol]))
+        return json.load(open(stats_paths.get(protocol, stats_paths["A"])))
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # Per-run prints (seed, parameter count, anchor weights) would break the progress bars
@@ -312,27 +361,30 @@ def run_experiment(name: str, config_path: str, k_shot: int, seed: int, results_
         datamodule = FewShotDataModule(cfg)
         model = FewShotOrdinalRunner(cfg)
 
-    # Protocol C's checkpoint: best val_qwk on the validation set. The validation set only
-    # picks this checkpoint; it never changes training (no early stopping, so every run
-    # trains the full budget and Protocol A's last epoch does not depend on it).
+    # Protocol C's checkpoint (only with validation): best val_qwk on the validation set. It
+    # never changes training: no early stopping, every run trains the full budget.
     # train.early_stopping_patience in the configs is no longer read.
-    monitor = cfg.train.get("early_stopping_monitor", "val_qwk")
-    mode = cfg.train.get("early_stopping_mode", "max")
-    checkpoint = ModelCheckpoint(dirpath=str(out_dir), filename="best", monitor=monitor, mode=mode,
-                                 save_top_k=1, enable_version_counter=False)
+    checkpoint = None
+    if validate:
+        checkpoint = ModelCheckpoint(dirpath=str(out_dir), filename="best",
+                                     monitor=cfg.train.get("early_stopping_monitor", "val_qwk"),
+                                     mode=cfg.train.get("early_stopping_mode", "max"),
+                                     save_top_k=1, enable_version_counter=False)
     # save_last=True only refreshes last.ckpt when the best improves, so a resumed run restarted
     # from its best epoch. This callback writes the true last epoch after every epoch.
     last_checkpoint = ModelCheckpoint(dirpath=str(out_dir), filename="last", monitor=None, save_top_k=1,
                                       every_n_epochs=1, enable_version_counter=False)
     recorder = RunRecorder()
-    callbacks = [checkpoint, last_checkpoint, EpochBar(f"{name} | k={k_shot} seed={seed}", cfg.train.epochs),
-                 recorder]
+    callbacks = [c for c in (checkpoint, last_checkpoint) if c is not None] + [
+        EpochBar(f"{name} | k={k_shot} seed={seed}", cfg.train.epochs), recorder]
     precision = "bf16-mixed" if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else "32-true"
     trainer = pl.Trainer(
         max_epochs=cfg.train.epochs if k_shot != 0 else 0,
         accelerator="auto", devices=1, precision=precision, gradient_clip_val=1.0,
         callbacks=callbacks, log_every_n_steps=1, enable_checkpointing=True, logger=False,
         enable_progress_bar=False, enable_model_summary=False,
+        # Without validation the loop and Lightning's sanity check never run
+        limit_val_batches=1.0 if validate else 0, num_sanity_val_steps=2 if validate else 0,
     )
 
     geometry = []
@@ -350,14 +402,12 @@ def run_experiment(name: str, config_path: str, k_shot: int, seed: int, results_
         # Protocol A: the model as training left it, i.e. the last epoch (k = 0: untrained)
         trainer.test(model, datamodule=datamodule, verbose=False)
         metrics = {"A": json_safe(model.latest_metrics)}
-        # Protocol C (oracle): the checkpoint with the best val_qwk on the validation set
-        if k_shot != 0 and checkpoint.best_model_path:
+        # Protocol C (oracle, only with validation): the best val_qwk checkpoint
+        if validate and checkpoint.best_model_path:
             best_state = torch.load(checkpoint.best_model_path, map_location="cpu", weights_only=False)
             model.load_state_dict(best_state["state_dict"])
             trainer.test(model, datamodule=datamodule, verbose=False)
             metrics["C"] = json_safe(model.latest_metrics)
-        else:
-            metrics["C"] = metrics["A"]   # zero-shot: nothing to select
         test_seconds = time.time() - t_test
 
     for p, path in stats_paths.items():
@@ -366,10 +416,10 @@ def run_experiment(name: str, config_path: str, k_shot: int, seed: int, results_
     if geometry:
         with open(out_dir / "geometry.json", "w") as f:
             json.dump(json_safe(geometry), f, indent=2)
-    # Everything last.ckpt holds beyond best.ckpt (except its weights and optimizer state, which
-    # only serve to resume) goes into run_info.json; then last.ckpt is no longer needed.
+    # Everything last.ckpt holds beyond the saved weights (the optimizer state only serves
+    # to resume) goes into run_info.json; then last.ckpt is no longer needed.
     info = _run_info(trainer, model, datamodule, recorder, checkpoint, best_state, resumed_from, started,
-                     test_seconds)
+                     test_seconds, validate)
     with open(out_dir / "run_info.json", "w") as f:
         json.dump(info, f, indent=2)
     if last_ckpt.exists():
@@ -381,19 +431,23 @@ def run_experiment(name: str, config_path: str, k_shot: int, seed: int, results_
         del state
         if not keep_last_ckpt:
             last_ckpt.unlink()
-    return metrics[protocol]
+    return metrics.get(protocol, metrics["A"])
 
 
-def find_runs(results_root, names, modality: str = "CFP", protocol: str = "A") -> pd.DataFrame:
+def find_runs(results_root, names, modality: str = "CFP", protocol: str = "main") -> pd.DataFrame:
     """Finished runs recorded under any of `names` (one row per k and seed), without training.
 
-    protocol "A" reads test_stats.json (last epoch), "C" test_stats_oracle.json (best val
-    checkpoint). In the legacy results_shared/ only test_stats.json exists, and it holds
-    the earlier protocol (best checkpoint with early stopping).
+    protocol "main" (default): Protocol C at k = -1, A otherwise; runs whose config breaks
+    that rule (or predates train.validate) are skipped (see _main_protocol). "A" reads
+    test_stats.json (last epoch), "C" test_stats_oracle.json (best val checkpoint), wherever
+    they exist. In the legacy results_shared/ only test_stats.json exists, and it holds the
+    earlier protocol (best checkpoint with early stopping): read it with protocol "A", or
+    with load_results(..., source="legacy").
 
-    Reads names.txt of every cached config, so it also finds runs made from
-    configs that do not exist on the current branch. If one name was used for
-    several configs, only the most recently registered config is kept.
+    Reads names.txt of every cached config, so it also finds runs made from configs that
+    do not exist on the current branch. A model's full-data and few-shot configs differ only
+    in train.validate and are merged; if one name was used for genuinely different configs,
+    only the most recently registered one (with its validate twin) is kept.
     """
     names = [names] if isinstance(names, str) else list(names)
     rows = []
@@ -402,11 +456,141 @@ def find_runs(results_root, names, modality: str = "CFP", protocol: str = "A") -
                 if name in p.read_text(encoding="utf-8").splitlines()]
         if not keys:
             continue
-        if len(keys) > 1:
-            print(f"'{name}' was run with {len(keys)} different configs; using the most recent one")
-        key_dir = max(keys, key=lambda p: (p / "names.txt").stat().st_mtime)
-        for stats in sorted(key_dir.glob(f"{modality}_*shot_s*/{STATS_FILES[protocol]}")):
-            k, seed = stats.parent.name.split("_")[1].replace("shot", ""), stats.parent.name.split("_s")[-1]
-            rows.append({"Variant": name, "k": int(k), "Seed": int(seed), "config_key": key_dir.name,
-                         **json.load(open(stats))})
+        mtime = lambda d: (d / "names.txt").stat().st_mtime
+        groups = {d: _group_id(d) for d in keys}
+        newest = groups[max(keys, key=mtime)]
+        if len(set(groups.values())) > 1:
+            print(f"'{name}' was run with {len(set(groups.values()))} different configs; using the most recent one")
+        group = {d: OmegaConf.load(d / "config.yaml") for d in keys if groups[d] == newest}
+        if any("validate" in c.get("train", {}) for c in group.values()):   # skip pre-validate twins
+            group = {d: c for d, c in group.items() if "validate" in c.get("train", {})}
+        found = {}
+        for key_dir in sorted(group, key=mtime):   # newest last wins
+            saved = group[key_dir]
+            for run in sorted(key_dir.glob(f"{modality}_*shot_s*")):
+                k, seed = int(run.name.split("_")[1].replace("shot", "")), int(run.name.split("_s")[-1])
+                used = _main_protocol(saved, k) if protocol == "main" else protocol
+                stats = run / STATS_FILES[used] if used else None
+                if stats is not None and stats.exists():
+                    found[(k, seed)] = {"Variant": name, "k": k, "Seed": seed, "config_key": key_dir.name,
+                                        "protocol": used, **json.load(open(stats))}
+        rows += [found[ks] for ks in sorted(found)]
     return pd.DataFrame(rows)
+
+
+def _group_id(key_dir) -> str:
+    """Config identity without train.validate: a model's full-data (validated) and few-shot
+    configs differ only there, so they belong to one group."""
+    conf = OmegaConf.load(Path(key_dir) / "config.yaml")
+    if "train" in conf and "validate" in conf.train:
+        with open_dict(conf):
+            conf.train.pop("validate")
+    return config_key(conf)
+
+
+_RESULT_COLUMNS = ["Model", "k", "Seed", "protocol", "config_key"]
+
+
+def load_results(results_root, models: dict, protocol: str = "main", source: str = "v2",
+                 zero_shot: bool = True, own_zero_shot=(), modality: str = "CFP") -> pd.DataFrame:
+    """Tidy results (Model, k, Seed, protocol, config_key, metrics) of several models.
+
+    models: display label -> names the runs may be recorded under.
+    source "v2" (default): results_shared_v2/ with `protocol` ("main": C at k = -1, A
+    otherwise); appends the shared zero-shot rows (protocol "ZS") when zero_shot is True.
+    source "legacy": results_shared/ runs of the earlier protocol (best val_qwk checkpoint
+    with early stopping), labelled "C-legacy"; their k = 0 (untrained model) is dropped.
+    k = 0 rows of a model are kept only if its label is in `own_zero_shot` (models whose grade
+    embeddings come from fixed text, i.e. the directions), seed 1 only: k = 0 has no training,
+    so every seed gives the same model. Every other k = 0 is an untrained random prompt.
+    """
+    if source not in ("v2", "legacy"):
+        raise ValueError(f"source must be 'v2' or 'legacy', got {source!r}")
+    frames = []
+    for label, names in models.items():
+        if source == "legacy":
+            df = find_runs(results_root, names, modality, protocol="A")
+            if not df.empty:
+                df = df[df["k"] != 0].assign(protocol="C-legacy")
+        else:
+            df = find_runs(results_root, names, modality, protocol=protocol)
+            if not df.empty:
+                keep_k0 = label in own_zero_shot
+                df = df[(df["k"] != 0) | (keep_k0 & (df["Seed"] == 1))]
+        if not df.empty:
+            frames.append(df.drop(columns="Variant").assign(Model=label))
+    if source == "v2" and zero_shot:
+        from src.utils.zero_shot import load_zero_shot
+        zs = load_zero_shot(results_root)
+        if not zs.empty:
+            frames.append(zs)
+    if not frames:
+        return pd.DataFrame(columns=_RESULT_COLUMNS)
+    df = pd.concat(frames, ignore_index=True)
+    return df[_RESULT_COLUMNS + [c for c in df.columns if c not in _RESULT_COLUMNS]]
+
+
+def summary_table(df: pd.DataFrame, metric: str, std: bool = True) -> pd.DataFrame:
+    """Model x k table of "mean ± std (n)" ("mean" for one run or a zero-shot row, "—" if none).
+
+    Refuses rows of different protocols at the same k >= 1 (e.g. Protocol A next to
+    C-legacy): those belong in separate tables.
+    """
+    shots = df[df["k"] >= 1]
+    mixed = shots.groupby("k")["protocol"].nunique()
+    if (mixed > 1).any():
+        raise ValueError(f"Protocol A and C/C-legacy rows at the same k {sorted(mixed[mixed > 1].index)}: "
+                         "show them in separate tables")
+    cells = {}
+    for (model, k), g in df.groupby(["Model", "k"]):
+        v = g[metric].dropna()
+        if v.empty:
+            continue
+        single = not std or len(v) == 1 or (g["protocol"] == "ZS").all()
+        cells[(model, k)] = f"{v.mean():.3f}" if single else f"{v.mean():.3f} ± {v.std():.3f} ({len(v)})"
+    table = pd.Series(cells, dtype=object).unstack()
+    table = table.reindex(index=list(dict.fromkeys(df["Model"])), columns=sorted(table.columns))
+    return table.fillna("—").rename_axis(index="Model", columns="k")
+
+
+def refresh_index(results_root) -> pd.DataFrame:
+    """Write <results_root>/index.csv: one row per cached config. Reads only; deletes nothing.
+
+    status "current": the config has train.validate and belongs to the newest config group
+    of one of its names; otherwise "superseded".
+    """
+    root = Path(results_root)
+    keys = [p.parent for p in root.glob("*/names.txt")]
+    mtime = lambda d: (d / "names.txt").stat().st_mtime
+    groups = {d: _group_id(d) for d in keys}
+    by_name = {}
+    for d in keys:
+        for n in (d / "names.txt").read_text(encoding="utf-8").splitlines():
+            if n:
+                by_name.setdefault(n, []).append(d)
+    current = {groups[max(ds, key=mtime)] for ds in by_name.values()}
+    rows = []
+    for d in sorted(keys, key=mtime):
+        conf = OmegaConf.load(d / "config.yaml")
+        has_validate = OmegaConf.select(conf, "train.validate") is not None
+        runs, oracle = {}, {}
+        for r in d.glob("*_*shot_s*"):
+            k = int(r.name.split("_")[1].replace("shot", ""))
+            runs[k] = runs.get(k, 0) + (r / STATS_FILES["A"]).exists()
+            oracle[k] = oracle.get(k, 0) + (r / STATS_FILES["C"]).exists()
+        rows.append({
+            "config_key": d.name,
+            "names": "; ".join(n for n in (d / "names.txt").read_text(encoding="utf-8").splitlines() if n),
+            "validate": OmegaConf.select(conf, "train.validate") if has_validate else "absent",
+            "optimizer": OmegaConf.select(conf, "train.optimizer"),
+            "weight_decay": OmegaConf.select(conf, "train.weight_decay"),
+            "full_finetune": OmegaConf.select(conf, "model.image_encoder.full_finetune"),
+            "epochs": OmegaConf.select(conf, "train.epochs"),
+            "runs_by_k": json.dumps({k: n for k, n in sorted(runs.items()) if n}),
+            "oracle_by_k": json.dumps({k: n for k, n in sorted(oracle.items()) if n}),
+            "status": "current" if has_validate and groups[d] in current else "superseded",
+            "last_modified": datetime.fromtimestamp(mtime(d)).isoformat(timespec="seconds"),
+        })
+    index = pd.DataFrame(rows)
+    index.to_csv(root / "index.csv", index=False)
+    return index
