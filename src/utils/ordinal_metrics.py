@@ -87,3 +87,40 @@ def ordinal_shape_metrics(targets, preds, probs, K: int) -> dict:
         "mean_mass_by_dist": mean_mass_by_dist(cm),
         "ece": expected_calibration_error(probs, targets),
     }
+
+
+def compute_metrics(targets, preds, probs, num_ranks: int) -> dict:
+    """Every test metric of one evaluation, exactly as the runners compute them
+    (`_shared_eval_epoch_end`): qwk, mae, f1, auc, acc, los, nll, brier and the
+    ordinal shape metrics. Used where no runner is involved (zero-shot CLIP)."""
+    from sklearn.metrics import accuracy_score, cohen_kappa_score, f1_score, mean_absolute_error, roc_auc_score
+
+    targets, preds, probs = np.asarray(targets), np.asarray(preds), np.asarray(probs)
+    qwk = cohen_kappa_score(targets, preds, weights="quadratic")
+    mae = mean_absolute_error(targets, preds)
+    macro_f1 = f1_score(targets, preds, average="macro", zero_division=0)
+    acc = accuracy_score(targets, preds)
+    try:
+        if num_ranks == 2:
+            auc = roc_auc_score(targets, probs[:, 1])
+        else:
+            auc = roc_auc_score(targets, probs, multi_class="ovr", average="macro")
+    except ValueError:
+        auc = 0.0  # not every class present
+
+    # Local Ordinality Score: the predicted rank is a local peak of the predicted distribution
+    left_ok = np.ones(len(preds), dtype=bool)
+    right_ok = np.ones(len(preds), dtype=bool)
+    non_zero = preds > 0
+    left_ok[non_zero] = probs[non_zero, preds[non_zero]] > probs[non_zero, preds[non_zero] - 1]
+    non_last = preds < num_ranks - 1
+    right_ok[non_last] = probs[non_last, preds[non_last]] > probs[non_last, preds[non_last] + 1]
+    los = float((left_ok & right_ok).mean())
+
+    shape = ordinal_shape_metrics(targets, preds, probs, num_ranks)
+    # Proper scoring rules for the predicted grade distribution
+    p_true = probs[np.arange(len(targets)), targets]
+    nll = float(-np.log(np.clip(p_true, 1e-12, None)).mean())
+    brier = float(((probs - np.eye(num_ranks)[targets]) ** 2).sum(axis=1).mean())
+    return {"qwk": qwk, "mae": mae, "f1": macro_f1, "auc": auc, "acc": acc, "los": los,
+            "nll": nll, "brier": brier, **shape}

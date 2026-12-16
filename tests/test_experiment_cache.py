@@ -22,8 +22,10 @@ def test_key_changes_with_anything_that_matters():
 def test_same_config_through_overrides_or_file_shares_a_key():
     # The main notebook builds variants from overrides; direction notebooks use config files
     via_file = load_run_config("configs/ours_plus_l2rclip.yaml", 4, 1)
+    # deepdrid_cfp.yaml sets RAdam for our model; ours_plus_l2rclip.yaml keeps default.yaml's AdamW
     via_overrides = load_run_config("configs/deepdrid_cfp.yaml", 4, 1, overrides=[
-        "model.prompt_learner.name=rankformer_prompt_learner", "loss.mu_pairwise=1.0"])
+        "model.prompt_learner.name=rankformer_prompt_learner", "loss.mu_pairwise=1.0",
+        "train.optimizer=adamw", "train.weight_decay=1e-4"])
     assert config_key(via_file) == config_key(via_overrides)
 
 
@@ -38,3 +40,30 @@ def test_find_runs_by_name(tmp_path):
         df = find_runs(tmp_path, [name])
         assert len(df) == 1 and df.iloc[0]["k"] == 8 and df.iloc[0]["Seed"] == 2 and df.iloc[0]["qwk"] == 0.5
     assert find_runs(tmp_path, ["Direction 1"]).empty
+
+
+def test_validate_auto_resolves_by_k():
+    # Validation (Protocol C) only at full data; few-shot and zero-shot never validate
+    assert load_run_config("configs/deepdrid_cfp.yaml", -1, 1).train.validate is True
+    for k in (0, 1, 32):
+        assert load_run_config("configs/deepdrid_cfp.yaml", k, 1).train.validate is False
+
+
+def test_explicit_validate_wins():
+    assert load_run_config("configs/deepdrid_cfp.yaml", -1, 1, ["train.validate=false"]).train.validate is False
+    assert load_run_config("configs/deepdrid_cfp.yaml", 4, 1, ["train.validate=true"]).train.validate is True
+
+
+def test_auto_keeps_k_shot_keys():
+    for k in (1, 4, 32):
+        assert config_key(load_run_config("configs/deepdrid_cfp.yaml", k, 1)) == \
+            config_key(load_run_config("configs/deepdrid_cfp.yaml", k, 1, ["train.validate=false"]))
+    assert config_key(load_run_config("configs/deepdrid_cfp.yaml", -1, 1)) == \
+        config_key(load_run_config("configs/deepdrid_cfp.yaml", -1, 1, ["train.validate=true"]))
+
+
+def test_seeds_for_zero_shot():
+    from src.utils.experiment import seeds_for
+    assert seeds_for(0) == [1]
+    assert seeds_for(4) == [1, 2, 3, 4, 5]
+    assert seeds_for(-1) == [1, 2, 3]
