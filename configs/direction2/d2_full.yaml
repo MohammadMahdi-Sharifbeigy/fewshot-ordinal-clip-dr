@@ -5,6 +5,9 @@
 defaults:
   - ../deepdrid_cfp
 model:
+  image_encoder:
+    full_finetune: true          # default: every RN50 weight trained (LoRA stays on), with RAdam;
+                                 # the ablations inherit it. Variant +W: false + AdamW (notebook 5c)
   prompt_learner:
     name: "text_lora_prototypes"
     prompt_set: "icdr_ensemble"       # icdr_ensemble | icdr_clinical | plain | clip_template

@@ -1,0 +1,11 @@
+# Ours (Full), the main model: deepdrid_cfp.yaml (RAdam, weight decay 5e-4) with every
+# RN50 image-encoder weight trained (LoRA stays on). Full fine-tuning collapsed with AdamW
+# and trained with RAdam (recipe notebook, sections 8 and 8b). The only variant is +W:
+# LoRA without full fine-tuning, AdamW with weight decay 1e-4 (main notebook, 5b-3).
+# deepdrid_cfp.yaml itself stays without full fine-tuning: the recipe notebook adds F
+# step by step on top of it.
+defaults:
+  - deepdrid_cfp
+model:
+  image_encoder:
+    full_finetune: true
