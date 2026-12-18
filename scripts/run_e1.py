@@ -68,6 +68,8 @@ def main():
     settings = {"steps": args.steps, "lr": args.lr, "weight_decay": args.weight_decay, "alpha": args.alpha,
                 "views": int(train["feats"].shape[1]), "backbone": "CLIP RN50 (frozen)"}
     rows, t0 = [], time.time()
+    print(f"fitting heads: {len(args.ks)} values of k x {args.seeds} seeds x 2 variants "
+          f"(finished runs are reused)", flush=True)
     for k in args.ks:
         for seed in range(1, args.seeds + 1):
             idx = torch.tensor([index[p] for p in support_paths(df_train, k, seed)])
@@ -86,7 +88,7 @@ def main():
                     json.dump(m, open(out, "w"), indent=2)
                 rows.append({"variant": variant, "k": k, "seed": seed,
                              **{c: m[c] for c in ("qwk", "mae", "f1", "auc", "odc_full", "ece") if c in m}})
-        print(f"k={k}: {args.seeds} seeds done ({time.time() - t0:.0f} s)")
+        print(f"k={k}: {args.seeds} seeds done ({time.time() - t0:.0f} s)", flush=True)
 
     res = pd.DataFrame(rows)
     res.to_csv(root / OUT / "summary.csv", index=False)
